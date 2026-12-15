@@ -1,6 +1,6 @@
 [project]
 name = "recipe-builder"
-version = "0.1.0"
+version = "0.0.1"
 description = "Generate standardized recipe documents"
 readme = "README.md"
 requires-python = ">=3.12"
