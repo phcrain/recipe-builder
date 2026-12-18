@@ -1,4 +1,3 @@
-
 name: Deploy Shinylive application
 
 on:
@@ -8,6 +7,9 @@ on:
     branches: [main]
 
 jobs:
+  # ==========================================================
+  # 1. BUILD AND TEST BEFORE DEPLOYMENT
+  # ==========================================================
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -64,37 +66,151 @@ jobs:
 
                   errors = []
 
+                  # Capture JavaScript exceptions
                   page.on(
                       "pageerror",
-                      lambda error: errors.append(str(error))
+                      lambda error: errors.append(
+                          f"JAVASCRIPT EXCEPTION: {error}"
+                      )
                   )
 
-                  print("Opening local Shinylive application...")
-
-                  await page.goto(
-                      "http://localhost:8008/",
-                      wait_until="domcontentloaded",
-                      timeout=60000
+                  # Capture browser console errors
+                  page.on(
+                      "console",
+                      lambda message: errors.append(
+                          f"CONSOLE ERROR: {message.text}"
+                      ) if message.type == "error" else None
                   )
 
-                  print("Waiting for Shiny application startup...")
-
-                  await page.locator("#app-ready").wait_for(
-                      state="attached",
-                      timeout=180000
+                  # Capture failed network requests
+                  page.on(
+                      "requestfailed",
+                      lambda request: errors.append(
+                          f"REQUEST FAILED: {request.url} - "
+                          f"{request.failure}"
+                      )
                   )
 
-                  if errors:
-                      raise Exception(
-                          "JavaScript errors:\n" + "\n".join(errors)
+                  # Capture HTTP errors
+                  page.on(
+                      "response",
+                      lambda response: errors.append(
+                          f"HTTP ERROR: {response.status} - "
+                          f"{response.url}"
+                      ) if response.status >= 400 else None
+                  )
+
+                  try:
+                      print("Opening local Shinylive application...")
+
+                      await page.goto(
+                          "http://localhost:8008/",
+                          wait_until="domcontentloaded",
+                          timeout=60000
                       )
 
-                  print("SUCCESS: Shinylive application started!")
+                      print("Waiting for Shiny application startup...")
 
-                  await browser.close()
+                      await page.locator("#app-ready").wait_for(
+                          state="attached",
+                          timeout=180000
+                      )
+
+                      if errors:
+                          raise Exception(
+                              "Browser errors detected:\n"
+                              + "\n".join(errors)
+                          )
+
+                      print("SUCCESS: Shinylive application started!")
+
+                  except Exception as e:
+                      errors.append(
+                          f"APPLICATION STARTUP FAILED: {e}"
+                      )
+
+                      print("\n" + "=" * 60)
+                      print("SHINYLIVE APPLICATION ERROR REPORT")
+                      print("=" * 60)
+
+                      for error in errors:
+                          print(error)
+
+                      # Inspect potential Shiny error elements
+                      print("\nSHINY ERROR ELEMENTS:")
+
+                      for selector in [
+                          ".shiny-output-error",
+                          ".shiny-error",
+                          ".traceback",
+                          "pre"
+                      ]:
+                          try:
+                              elements = await page.locator(
+                                  selector
+                              ).all_inner_texts()
+
+                              for element in elements:
+                                  print(
+                                      f"{selector}: {element[:3000]}"
+                                  )
+                          except Exception:
+                              pass
+
+                      # Capture visible page content
+                      print("\nPAGE CONTENT:")
+
+                      try:
+                          content = await page.locator(
+                              "body"
+                          ).inner_text()
+
+                          print(content[:10000])
+                      except Exception as page_error:
+                          print(f"Could not capture page: {page_error}")
+
+                      # Save screenshot
+                      try:
+                          await page.screenshot(
+                              path="shinylive-local-error.png",
+                              full_page=True
+                          )
+                          print("\nScreenshot saved.")
+                      except Exception as screenshot_error:
+                          print(
+                              f"Screenshot failed: {screenshot_error}"
+                          )
+
+                      # Save diagnostic log
+                      with open(
+                          "shinylive-local-error.log",
+                          "w",
+                          encoding="utf-8"
+                      ) as f:
+                          f.write(
+                              "\n".join(errors)
+                          )
+
+                      raise
+
+                  finally:
+                      await browser.close()
 
           asyncio.run(main())
           PY
+
+      # Upload diagnostics if pre-deployment test fails
+      - name: Upload local test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shinylive-local-error-report
+          path: |
+            shinylive-local-error.png
+            shinylive-local-error.log
+            /tmp/server.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # Upload only if the browser test succeeds
       - name: Upload website artifact
@@ -103,6 +219,10 @@ jobs:
         with:
           path: "docs/"
 
+
+  # ==========================================================
+  # 2. DEPLOY TO GITHUB PAGES
+  # ==========================================================
   deploy:
     if: github.ref == 'refs/heads/main'
     needs: build
@@ -111,7 +231,7 @@ jobs:
     concurrency:
       group: github-pages
       cancel-in-progress: false
-    
+
     permissions:
       pages: write
       id-token: write
@@ -130,6 +250,10 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
+
+  # ==========================================================
+  # 3. TEST ACTUAL DEPLOYED APPLICATION
+  # ==========================================================
   test-deployment:
     name: Test deployed Shinylive application
     if: github.ref == 'refs/heads/main'
@@ -164,39 +288,151 @@ jobs:
 
                   errors = []
 
+                  # Capture JavaScript exceptions
                   page.on(
                       "pageerror",
-                      lambda error: errors.append(str(error))
+                      lambda error: errors.append(
+                          f"JAVASCRIPT EXCEPTION: {error}"
+                      )
+                  )
+
+                  # Capture browser console errors
+                  page.on(
+                      "console",
+                      lambda message: errors.append(
+                          f"CONSOLE ERROR: {message.text}"
+                      ) if message.type == "error" else None
+                  )
+
+                  # Capture failed network requests
+                  page.on(
+                      "requestfailed",
+                      lambda request: errors.append(
+                          f"REQUEST FAILED: {request.url} - "
+                          f"{request.failure}"
+                      )
+                  )
+
+                  # Capture HTTP errors
+                  page.on(
+                      "response",
+                      lambda response: errors.append(
+                          f"HTTP ERROR: {response.status} - "
+                          f"{response.url}"
+                      ) if response.status >= 400 else None
                   )
 
                   url = os.environ["PAGE_URL"]
 
-                  print(f"Testing deployed application: {url}")
+                  try:
+                      print(f"Testing deployed application: {url}")
 
-                  await page.goto(
-                      url,
-                      wait_until="domcontentloaded",
-                      timeout=60000
-                  )
-
-                  # Wait for Pyodide and the Shiny app
-                  # to initialize successfully.
-                  await page.locator(
-                      "#app-ready"
-                  ).wait_for(
-                      state="attached",
-                      timeout=180000
-                  )
-
-                  if errors:
-                      raise Exception(
-                          "Browser JavaScript errors:\n"
-                          + "\n".join(errors)
+                      await page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=60000
                       )
 
-                  print("SUCCESS: Shinylive application loaded!")
+                      print("Waiting for Pyodide and Shiny startup...")
 
-                  await browser.close()
+                      await page.locator("#app-ready").wait_for(
+                          state="attached",
+                          timeout=180000
+                      )
+
+                      if errors:
+                          raise Exception(
+                              "Browser errors detected:\n"
+                              + "\n".join(errors)
+                          )
+
+                      print(
+                          "SUCCESS: Deployed Shinylive application loaded!"
+                      )
+
+                  except Exception as e:
+                      errors.append(
+                          f"DEPLOYMENT TEST FAILED: {e}"
+                      )
+
+                      print("\n" + "=" * 60)
+                      print("DEPLOYED SHINYLIVE ERROR REPORT")
+                      print("=" * 60)
+
+                      for error in errors:
+                          print(error)
+
+                      # Inspect potential Shiny error elements
+                      print("\nSHINY ERROR ELEMENTS:")
+
+                      for selector in [
+                          ".shiny-output-error",
+                          ".shiny-error",
+                          ".traceback",
+                          "pre"
+                      ]:
+                          try:
+                              elements = await page.locator(
+                                  selector
+                              ).all_inner_texts()
+
+                              for element in elements:
+                                  print(
+                                      f"{selector}: {element[:3000]}"
+                                  )
+                          except Exception:
+                              pass
+
+                      # Capture visible page content
+                      print("\nPAGE CONTENT:")
+
+                      try:
+                          content = await page.locator(
+                              "body"
+                          ).inner_text()
+
+                          print(content[:10000])
+                      except Exception as page_error:
+                          print(f"Could not capture page: {page_error}")
+
+                      # Save screenshot
+                      try:
+                          await page.screenshot(
+                              path="shinylive-deployed-error.png",
+                              full_page=True
+                          )
+                          print("\nScreenshot saved.")
+                      except Exception as screenshot_error:
+                          print(
+                              f"Screenshot failed: {screenshot_error}"
+                          )
+
+                      # Save diagnostic log
+                      with open(
+                          "shinylive-deployed-error.log",
+                          "w",
+                          encoding="utf-8"
+                      ) as f:
+                          f.write(
+                              "\n".join(errors)
+                          )
+
+                      raise
+
+                  finally:
+                      await browser.close()
 
           asyncio.run(main())
           PY
+
+      # Upload diagnostics if deployed test fails
+      - name: Upload deployed test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shinylive-deployed-error-report
+          path: |
+            shinylive-deployed-error.png
+            shinylive-deployed-error.log
+          if-no-files-found: ignore
+          retention-days: 7
