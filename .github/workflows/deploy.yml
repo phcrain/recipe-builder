@@ -45,7 +45,80 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     runs-on: ubuntu-latest
+
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+      
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  test-deployment:
+    name: Test deployed Shinylive application
+    needs: deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Test deployed application
+        env:
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+        run: |
+          python - <<'PY'
+          import asyncio
+          import os
+          from playwright.async_api import async_playwright
+
+          async def main():
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch()
+                  page = await browser.new_page()
+
+                  errors = []
+
+                  page.on(
+                      "pageerror",
+                      lambda error: errors.append(str(error))
+                  )
+
+                  url = os.environ["PAGE_URL"]
+
+                  print(f"Testing deployed application: {url}")
+
+                  await page.goto(
+                      url,
+                      wait_until="domcontentloaded",
+                      timeout=60000
+                  )
+
+                  # Wait for Pyodide and the Shiny app
+                  # to initialize successfully.
+                  await page.locator(
+                      "#app-ready"
+                  ).wait_for(
+                      state="attached",
+                      timeout=180000
+                  )
+
+                  if errors:
+                      raise Exception(
+                          "Browser JavaScript errors:\n"
+                          + "\n".join(errors)
+                      )
+
+                  print("SUCCESS: Shinylive application loaded!")
+
+                  await browser.close()
+
+          asyncio.run(main())
+          PY
