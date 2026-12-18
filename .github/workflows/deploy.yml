@@ -1,3 +1,4 @@
+
 name: Deploy Shinylive application
 
 on:
@@ -9,33 +10,108 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install shinylive
         run: pip install shinylive==0.9.0
 
-      - name: Make shinylive deployment in docs/
+      - name: Export Shinylive application
         run: shinylive export . docs
 
+      # Install browser testing dependencies
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      # Serve the exported application locally
+      - name: Start local web server
+        run: |
+          python -m http.server 8008 --directory docs \
+            > /tmp/server.log 2>&1 &
+
+          for i in {1..30}; do
+            if curl -s http://localhost:8008/ > /dev/null; then
+              echo "Local server ready"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "Local server failed to start"
+          cat /tmp/server.log
+          exit 1
+
+      # Test the actual browser-based application
+      - name: Test Shinylive application
+        run: |
+          python - <<'PY'
+          import asyncio
+          from playwright.async_api import async_playwright
+
+          async def main():
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch()
+                  page = await browser.new_page()
+
+                  errors = []
+
+                  page.on(
+                      "pageerror",
+                      lambda error: errors.append(str(error))
+                  )
+
+                  print("Opening local Shinylive application...")
+
+                  await page.goto(
+                      "http://localhost:8008/",
+                      wait_until="domcontentloaded",
+                      timeout=60000
+                  )
+
+                  print("Waiting for Shiny application startup...")
+
+                  await page.locator("#app-ready").wait_for(
+                      state="attached",
+                      timeout=180000
+                  )
+
+                  if errors:
+                      raise Exception(
+                          "JavaScript errors:\n" + "\n".join(errors)
+                      )
+
+                  print("SUCCESS: Shinylive application started!")
+
+                  await browser.close()
+
+          asyncio.run(main())
+          PY
+
+      # Upload only if the browser test succeeds
       - name: Upload website artifact
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
         with:
           path: "docs/"
 
-
-  # After build job is finished, deploy the website to GitHub Pages
   deploy:
     if: github.ref == 'refs/heads/main'
     needs: build
+    timeout-minutes: 10
 
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    
     permissions:
       pages: write
       id-token: write
@@ -48,7 +124,7 @@ jobs:
 
     outputs:
       page_url: ${{ steps.deployment.outputs.page_url }}
-      
+
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
@@ -56,8 +132,10 @@ jobs:
 
   test-deployment:
     name: Test deployed Shinylive application
+    if: github.ref == 'refs/heads/main'
     needs: deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Set up Python
