@@ -74,7 +74,40 @@ recipe_card = ui.card(
 )
 
 app_ui = ui.page_fluid(
-    ui.h2("Recipe Doc Builder", class_="mt-3"),
+    ui.div(
+        ui.h2("Recipe Doc Builder", class_="mb-0"),
+        ui.tags.a(
+            ui.tags.svg(
+                ui.tags.path(
+                    d="M12 .5C5.65 .5.5 5.65.5 12c0 5.1 "
+                      "3.3 9.4 7.9 10.9.6.1.8-.3.8-.6v-2.1 "
+                      "c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.6-1.3-1.6 "
+                      "-1-.7.1-.7.1-.7 1.1.1 1.7 1.1 1.7 1.1 "
+                      "1 .1.7 2.2 3.8 1.6.1-.7.4-1.2.7-1.5 "
+                      "-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.3 "
+                      "1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 "
+                      "1-.3 3.2 1.2a11 11 0 0 1 5.8 0 "
+                      "c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 "
+                      "2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 "
+                      "0 4.5-2.8 5.5-5.4 5.8.4.3.8 1 "
+                      ".8 2v3c0 .3.2.7.8.6A11.5 11.5 "
+                      "0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+                ),
+                viewBox="0 0 24 24",
+                width="24",
+                height="24",
+                fill="currentColor",
+                **{"aria-hidden": "true"},
+            ),
+            href="https://github.com/phcrain/recipe-builder",
+            target="_blank",
+            rel="noopener noreferrer",
+            class_="text-secondary",
+            title="View GitHub repository",
+            **{"aria-label": "View GitHub repository"},
+        ),
+        class_="d-flex justify-content-between align-items-center mt-3",
+    ),
     ui.layout_columns(details_card, recipe_card, col_widths=(6, 6)),
     ui.div(
         ui.input_action_button("build", "Create Word doc", class_="btn-primary"),
