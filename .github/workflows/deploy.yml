@@ -7,9 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  # ==========================================================
-  # 1. BUILD AND TEST BEFORE DEPLOYMENT
-  # ==========================================================
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -83,13 +81,22 @@ jobs:
                   )
 
                   # Capture failed network requests
-                  page.on(
-                      "requestfailed",
-                      lambda request: errors.append(
-                          f"REQUEST FAILED: {request.url} - "
-                          f"{request.failure}"
+                  def handle_request_failed(request):
+                      failure = str(request.failure)
+                  
+                      # Ignore requests explicitly canceled by the browser
+                      if "ERR_ABORTED" in failure:
+                          print(
+                              f"INFO: Ignoring canceled request: {request.url}"
+                          )
+                          return
+                  
+                      errors.append(
+                          f"REQUEST FAILED: {request.url} - {failure}"
                       )
-                  )
+                  
+                  
+                  page.on("requestfailed", handle_request_failed)
 
                   # Capture HTTP errors
                   page.on(
@@ -232,10 +239,6 @@ jobs:
         with:
           path: "docs/"
 
-
-  # ==========================================================
-  # 2. DEPLOY TO GITHUB PAGES
-  # ==========================================================
   deploy:
     if: github.ref == 'refs/heads/main'
     needs: build
@@ -263,10 +266,6 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
-
-  # ==========================================================
-  # 3. TEST ACTUAL DEPLOYED APPLICATION
-  # ==========================================================
   test-deployment:
     name: Test deployed Shinylive application
     if: github.ref == 'refs/heads/main'
@@ -318,13 +317,22 @@ jobs:
                   )
 
                   # Capture failed network requests
-                  page.on(
-                      "requestfailed",
-                      lambda request: errors.append(
-                          f"REQUEST FAILED: {request.url} - "
-                          f"{request.failure}"
+                  def handle_request_failed(request):
+                      failure = str(request.failure)
+                  
+                      # Ignore requests explicitly canceled by the browser
+                      if "ERR_ABORTED" in failure:
+                          print(
+                              f"INFO: Ignoring canceled request: {request.url}"
+                          )
+                          return
+                  
+                      errors.append(
+                          f"REQUEST FAILED: {request.url} - {failure}"
                       )
-                  )
+                  
+                  
+                  page.on("requestfailed", handle_request_failed)
 
                   # Capture HTTP errors
                   page.on(
