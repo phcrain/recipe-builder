@@ -123,6 +123,20 @@ async function gh(token: string, path: string, init: RequestInit = {}) {
   return data;
 }
 
+/** Pass GitHub's answer through, but turn a non-JSON error page into a JSON error the client can show. */
+async function relayGitHub(res: Response, headers: HeadersInit): Promise<Response> {
+  const text = await res.text();
+  try {
+    JSON.parse(text);
+    return new Response(text, { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
+  } catch {
+    return Response.json(
+      { error: "github_error", error_description: `GitHub answered HTTP ${res.status}: ${text.slice(0, 120)}` },
+      { status: res.status, headers }
+    );
+  }
+}
+
 async function route(request: Request, env: Env, headers: HeadersInit): Promise<Response> {
   const url = new URL(request.url);
 
@@ -142,7 +156,7 @@ async function route(request: Request, env: Env, headers: HeadersInit): Promise<
       headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID, scope: "public_repo" }),
     });
-    return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
+    return relayGitHub(res, headers);
   }
 
   if (url.pathname === "/device/token") {
@@ -157,7 +171,7 @@ async function route(request: Request, env: Env, headers: HeadersInit): Promise<
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       }),
     });
-    return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
+    return relayGitHub(res, headers);
   }
 
   if (url.pathname !== "/pr") return new Response("Not Found", { status: 404, headers });

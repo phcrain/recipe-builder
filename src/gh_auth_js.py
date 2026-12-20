@@ -28,11 +28,14 @@ GH_AUTH_JS = r"""
       body: JSON.stringify(body || {}),
       signal,
     });
+    const text = await resp.text();
     let data = {};
-    try { data = await resp.json(); } catch (_) {}
+    try { data = JSON.parse(text); } catch (_) {}
     if (!data || typeof data !== "object") data = {};
+    // Not JSON (e.g. a plain-text or HTML error page): keep the start of it so errors can show it.
+    if (!data.error && !data.access_token && text) data._text = text.slice(0, 120);
     data._status = resp.status;
-    console.debug("[gh-auth]", new Date().toISOString().slice(11, 19), path, "->", resp.status, data.error || "");
+    console.debug("[gh-auth]", new Date().toISOString().slice(11, 19), path, "->", resp.status, data.error || data._text || "");
     return data;
   }
 
@@ -76,7 +79,7 @@ GH_AUTH_JS = r"""
           return set({ status: "connected", token: r.access_token });
         }
         if (r._status === 429) {
-          return fail("Rate limited (HTTP 429) while waiting for approval: " + (r.error_description || r.error || "no detail given") + ". Wait a minute, then try again.");
+          return fail("Rate limited (HTTP 429) while waiting for approval: " + (r.error_description || r.error || r._text || "no detail given") + ". Wait a minute, then try again.");
         }
         // An error status with no GitHub error code (e.g. the relay is down) counts as a failed attempt.
         if (r._status >= 400 && !r.error) throw new Error("HTTP " + r._status);
@@ -109,7 +112,7 @@ GH_AUTH_JS = r"""
       if (run !== mine) return;
 
       if (flow._status >= 400 || !flow.device_code || !flow.user_code || !flow.verification_uri) {
-        return fail(flow.error_description || flow.error || "Could not start GitHub login (HTTP " + flow._status + ").");
+        return fail("Could not start GitHub login (HTTP " + flow._status + "): " + (flow.error_description || flow.error || flow._text || "no detail given"));
       }
 
       if (tab && !tab.closed) {
