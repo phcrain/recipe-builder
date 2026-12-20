@@ -4,6 +4,7 @@ from pyodide.http import pyfetch
 
 RELAY_BASE_URL = "https://recipe-pr-relay.p-crain.workers.dev"
 
+
 def slugify_recipe(title: str) -> str:
     chars = [c.lower() if c.isalnum() else "-" for c in title]
     slug = "".join(chars)
@@ -11,20 +12,44 @@ def slugify_recipe(title: str) -> str:
         slug = slug.replace("--", "-")
     return slug.strip("-")[:80] or "untitled-recipe"
 
+
+async def _post_json(url: str, payload: dict | None = None, headers: dict | None = None) -> dict:
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+
+    resp = await pyfetch(
+        url,
+        method="POST",
+        headers=req_headers,
+        body=json.dumps(payload if payload is not None else {}),
+    )
+    raw_text = await resp.string()
+    try:
+        data = json.loads(raw_text) if raw_text else {}
+    except Exception:
+        data = {"error": raw_text or f"Non-JSON response (HTTP {resp.status})"}
+
+    if not isinstance(data, dict):
+        data = {"data": data}
+    data["_status"] = resp.status
+    return data
+
+
 async def request_device_code() -> dict:
-    resp = await pyfetch(f"{RELAY_BASE_URL}/device/code", method="POST")
-    return await resp.json()
+    return await _post_json(f"{RELAY_BASE_URL}/device/code")
+
 
 async def poll_device_token(device_code: str) -> dict:
-    resp = await pyfetch(
+    return await _post_json(
         f"{RELAY_BASE_URL}/device/token",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        body=json.dumps({"device_code": device_code}),
+        payload={"device_code": device_code},
     )
-    return await resp.json()
 
-async def submit_recipe_pr(token: str, title: str, docx_bytes: bytes, slug: str = "", notes: str = "") -> dict:
+
+async def submit_recipe_pr(
+    token: str, title: str, docx_bytes: bytes, slug: str = "", notes: str = ""
+) -> dict:
     final_slug = slugify_recipe(slug or title)
     payload = {
         "slug": final_slug,
@@ -32,12 +57,8 @@ async def submit_recipe_pr(token: str, title: str, docx_bytes: bytes, slug: str 
         "notes": notes,
         "docx_base64": base64.b64encode(docx_bytes).decode("ascii"),
     }
-    resp = await pyfetch(
+    return await _post_json(
         f"{RELAY_BASE_URL}/pr",
-        method="POST",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        body=json.dumps(payload),
+        payload=payload,
+        headers={"Authorization": f"Bearer {token}"},
     )
-    data = await resp.json()
-    data["_status"] = resp.status
-    return data

@@ -47,6 +47,8 @@ def app_server(input, output, session):
     device_prompt = reactive.Value(None)  # {"verification_uri": ..., "user_code": ...}
     pr_result = reactive.Value(None)
     pr_busy = reactive.Value(False)
+    gh_polling = reactive.Value(False)
+    auth_gen = reactive.Value(0)
 
     custom_total = reactive.Value(False)  # True once the user edits Total by hand
 
@@ -202,12 +204,19 @@ def app_server(input, output, session):
     # Enable PR button only when both a docx and a GitHub session exist
     @reactive.effect
     def _sync_pr_button():
-        can_submit = (doc_bytes.get() is not None) and (gh_token.get() is not None) and (not pr_busy.get())
+        can_submit = (
+                (doc_bytes.get() is not None)
+                and (gh_token.get() is not None)
+                and (not pr_busy.get())
+        )
         ui.update_action_button("btn_open_pr", disabled=not can_submit)
+        ui.update_action_button("btn_gh_connect", disabled=gh_polling.get())
 
     @reactive.effect
     @reactive.event(input.btn_gh_disconnect)
     def _disconnect_gh():
+        auth_gen.set(peek(auth_gen) + 1)
+        gh_polling.set(False)
         gh_token.set(None)
         device_prompt.set(None)
         ui.notification_show("Disconnected GitHub session.", type="message")
@@ -215,54 +224,90 @@ def app_server(input, output, session):
     @reactive.effect
     @reactive.event(input.btn_gh_connect)
     async def _connect_gh():
-        device_prompt.set(None)
+        if peek(gh_polling):
+            return
+
+        gen = peek(auth_gen) + 1
+        auth_gen.set(gen)
+        gh_polling.set(True)
+        device_prompt.set({"info": "Requesting GitHub device code..."})
+
         try:
-            flow = await request_device_code()
-        except Exception as e:
-            device_prompt.set({"error": f"Failed to start GitHub login: {e}"})
-            return
-
-        device_code = flow.get("device_code")
-        user_code = flow.get("user_code")
-        verification_uri = flow.get("verification_uri")
-        interval = int(flow.get("interval", 5))
-        expires_in = int(flow.get("expires_in", 600))
-
-        if not device_code or not user_code or not verification_uri:
-            device_prompt.set({"error": flow.get("error_description") or "Unexpected Device Flow response."})
-            return
-
-        device_prompt.set({
-            "verification_uri": verification_uri,
-            "user_code": user_code,
-        })
-
-        elapsed = 0
-        while elapsed < expires_in:
-            await asyncio.sleep(interval)
-            elapsed += interval
             try:
-                token_resp = await poll_device_token(device_code)
+                flow = await request_device_code()
             except Exception as e:
-                device_prompt.set({"error": f"Polling error: {e}"})
+                device_prompt.set({"error": f"Failed to start GitHub login: {e}"})
                 return
 
-            if "access_token" in token_resp:
-                gh_token.set(token_resp["access_token"])
-                device_prompt.set(None)
-                ui.notification_show("GitHub account connected.", type="message")
+            if gen != peek(auth_gen):
                 return
 
-            err = token_resp.get("error")
-            if err == "authorization_pending":
-                continue
-            if err == "slow_down":
-                interval += 5
-                continue
-            device_prompt.set({"error": token_resp.get("error_description") or f"Auth failed: {err}"})
-            return
+            status = flow.get("_status", 200)
+            device_code = flow.get("device_code")
+            user_code = flow.get("user_code")
+            verification_uri = flow.get("verification_uri")
+            interval = max(int(flow.get("interval", 5) or 5), 5)
+            expires_in = int(flow.get("expires_in", 600) or 600)
 
-        device_prompt.set({"error": "Device code expired. Click Connect GitHub Account to try again."})
+            if status >= 400 or not device_code or not user_code or not verification_uri:
+                msg = flow.get("error_description") or flow.get("error") or f"Device flow failed (HTTP {status})."
+                device_prompt.set({"error": msg})
+                return
+
+            device_prompt.set({
+                "verification_uri": verification_uri,
+                "user_code": user_code,
+            })
+            ui.notification_show(
+                f"GitHub code: {user_code} — open {verification_uri}",
+                type="message",
+                duration=15,
+            )
+
+            elapsed = 0
+            while elapsed < expires_in and gen == peek(auth_gen):
+                await asyncio.sleep(interval)
+                elapsed += interval
+                if gen != peek(auth_gen):
+                    return
+
+                try:
+                    token_resp = await poll_device_token(device_code)
+                except Exception as e:
+                    device_prompt.set({"error": f"Polling error: {e}"})
+                    return
+
+                if gen != peek(auth_gen):
+                    return
+
+                poll_status = token_resp.get("_status", 200)
+                if poll_status == 429:
+                    device_prompt.set({"error": "Rate limited (429) while polling GitHub. Wait a minute and retry."})
+                    return
+
+                if "access_token" in token_resp:
+                    gh_token.set(token_resp["access_token"])
+                    device_prompt.set(None)
+                    ui.notification_show("GitHub account connected.", type="message")
+                    return
+
+                err = token_resp.get("error")
+                if err == "authorization_pending":
+                    continue
+                if err == "slow_down":
+                    interval = min(interval + 10, 30)
+                    continue
+
+                device_prompt.set({
+                    "error": token_resp.get("error_description") or f"Auth failed: {err or poll_status}",
+                })
+                return
+
+            if gen == peek(auth_gen):
+                device_prompt.set({"error": "Device code expired. Click Connect GitHub Account to try again."})
+        finally:
+            if gen == peek(auth_gen):
+                gh_polling.set(False)
 
     @render.ui
     def gh_auth_banner():
@@ -270,6 +315,8 @@ def app_server(input, output, session):
         if prompt:
             if "error" in prompt:
                 return ui.div(prompt["error"], class_="alert alert-danger py-2 small")
+            if "info" in prompt:
+                return ui.div(prompt["info"], class_="text-muted small mb-2")
             return ui.div(
                 ui.div("Authorize in GitHub using this one-time code:", class_="fw-semibold"),
                 ui.div(ui.tags.code(prompt["user_code"], class_="fs-5"), class_="my-1"),
