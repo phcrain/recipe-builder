@@ -1,4 +1,5 @@
 from shiny import ui
+from src.gh_auth_js import GH_AUTH_JS
 from src.helpers import MAX_HOURS, MAX_YIELD
 
 
@@ -24,11 +25,17 @@ def pr_panel_ui():
                 "btn_gh_disconnect",
                 "Disconnect",
                 class_="btn-outline-secondary",
+                disabled=True,
             ),
             class_="d-flex flex-wrap gap-2 mb-2",
         ),
         ui.output_ui("gh_auth_banner"),
-        ui.input_action_button("btn_open_pr", "Create Pull Request", class_="btn-outline-primary"),
+        ui.input_action_button(
+            "btn_open_pr",
+            "Create Pull Request",
+            class_="btn-outline-primary",
+            disabled=True,
+        ),
         ui.output_ui("pr_status"),
         class_="mb-4",
     )
@@ -106,6 +113,7 @@ recipe_card = ui.card(
 )
 
 app_ui = ui.page_fluid(
+    ui.head_content(ui.tags.script(ui.HTML(GH_AUTH_JS))),
     ui.div(
         ui.h2("Recipe Doc Builder", class_="mb-0"),
         ui.tags.a(

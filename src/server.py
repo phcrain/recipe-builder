@@ -2,15 +2,10 @@ import asyncio
 import re
 from pathlib import Path
 from shiny import reactive, render, ui
+from shiny.types import SilentException
 from src.builder import build_recipe
 from src.config import DOCX_MIME
-from src.github_pr import (
-    poll_device_token,
-    request_device_code,
-    slugify_recipe,
-    submit_recipe_pr,
-    copy_to_clipboard,
-)
+from src.github_pr import slugify_recipe, submit_recipe_pr
 from src.helpers import (
     hm_from_minutes,
     minutes_from_hm,
@@ -44,12 +39,23 @@ def app_server(input, output, session):
     doc_name = reactive.Value("Recipe.docx")
     doc_title = reactive.Value("")
 
-    gh_token = reactive.Value(None)
-    device_prompt = reactive.Value(None)  # {"verification_uri": ..., "user_code": ...}
     pr_result = reactive.Value(None)
     pr_busy = reactive.Value(False)
-    gh_polling = reactive.Value(False)
-    auth_gen = reactive.Value(0)
+
+    # GitHub login runs in the browser (src/gh_auth_js.py) and reports its state
+    # as input.gh_auth(): {"status": "idle" | "requesting" | "waiting" |
+    # "connected" | "error", ...}
+    @reactive.calc
+    def gh_state():
+        try:
+            return input.gh_auth() or {"status": "idle"}
+        except SilentException:  # nothing reported yet
+            return {"status": "idle"}
+
+    @reactive.calc
+    def gh_token():
+        s = gh_state()
+        return s.get("token") if s.get("status") == "connected" else None
 
     custom_total = reactive.Value(False)  # True once the user edits Total by hand
 
@@ -202,187 +208,65 @@ def app_server(input, output, session):
     def download_doc():
         yield peek(doc_bytes)
 
-    # Enable PR button only when both a docx and a GitHub session exist
+    # Button states follow the login state reported by the browser
     @reactive.effect
-    def _sync_pr_button():
-        polling = gh_polling.get()
+    def _sync_buttons():
+        status = gh_state().get("status")
+        busy = status in ("requesting", "waiting")
         can_submit = (
-                (doc_bytes.get() is not None)
-                and (gh_token.get() is not None)
-                and (not pr_busy.get())
+            doc_bytes.get() is not None
+            and gh_token() is not None
+            and not pr_busy.get()
         )
+        ui.update_action_button("btn_gh_connect", disabled=busy or status == "connected")
+        ui.update_action_button("btn_gh_cancel", disabled=not busy)
+        ui.update_action_button("btn_gh_disconnect", disabled=status != "connected")
         ui.update_action_button("btn_open_pr", disabled=not can_submit)
-        ui.update_action_button("btn_gh_connect", disabled=polling)
-        ui.update_action_button("btn_gh_cancel", disabled=not polling)
-
-    @reactive.effect
-    @reactive.event(input.btn_gh_cancel)
-    def _cancel_gh_login():
-        auth_gen.set(peek(auth_gen) + 1)
-        gh_polling.set(False)
-        device_prompt.set(None)
-        ui.notification_show("Cancelled GitHub login.", type="message")
-
-    @reactive.effect
-    @reactive.event(input.btn_gh_disconnect)
-    def _disconnect_gh():
-        auth_gen.set(peek(auth_gen) + 1)
-        gh_polling.set(False)
-        gh_token.set(None)
-        device_prompt.set(None)
-        pr_result.set(None)
-        ui.notification_show("Disconnected GitHub session.", type="message")
-
-    @reactive.effect
-    @reactive.event(input.btn_copy_code)
-    def _copy_device_code():
-        prompt = peek(device_prompt) or {}
-        code = prompt.get("user_code")
-        if not code:
-            return
-        copy_to_clipboard(code)
-        device_prompt.set({**prompt, "copied": True})
-        ui.notification_show("Copied code to clipboard.", type="message")
-
-    @reactive.effect
-    @reactive.event(input.btn_gh_connect)
-    async def _connect_gh():
-        if peek(gh_polling):
-            return
-
-        gen = peek(auth_gen) + 1
-        auth_gen.set(gen)
-        gh_polling.set(True)
-        device_prompt.set({"info": "Requesting GitHub device code..."})
-
-        try:
-            try:
-                flow = await request_device_code()
-            except Exception as e:
-                device_prompt.set({"error": f"Failed to start GitHub login: {e}"})
-                return
-
-            if gen != peek(auth_gen):
-                return
-
-            status = flow.get("_status", 200)
-            device_code = flow.get("device_code")
-            user_code = flow.get("user_code")
-            verification_uri = flow.get("verification_uri")
-            interval = max(int(flow.get("interval", 5) or 5), 5)
-            expires_in = int(flow.get("expires_in", 600) or 600)
-
-            if status >= 400 or not device_code or not user_code or not verification_uri:
-                msg = flow.get("error_description") or flow.get("error") or f"Device flow failed (HTTP {status})."
-                device_prompt.set({"error": msg})
-                return
-
-            device_prompt.set({
-                "verification_uri": verification_uri,
-                "user_code": user_code,
-                "copied": False,
-            })
-            copy_to_clipboard(user_code)
-            try:
-                import js
-
-                js.window.open(verification_uri, "_blank", "noopener,noreferrer")
-            except Exception:
-                pass
-            ui.notification_show(
-                f"Code {user_code} copied — authorize in the new tab.",
-                type="message",
-                duration=15,
-            )
-
-            elapsed = 0
-            while elapsed < expires_in and gen == peek(auth_gen):
-                await asyncio.sleep(interval)
-                elapsed += interval
-                if gen != peek(auth_gen):
-                    return
-
-                try:
-                    token_resp = await poll_device_token(device_code)
-                except Exception as e:
-                    device_prompt.set({"error": f"Polling error: {e}"})
-                    return
-
-                if gen != peek(auth_gen):
-                    return
-
-                poll_status = token_resp.get("_status", 200)
-                if poll_status == 429:
-                    device_prompt.set({"error": "Rate limited (429) while polling GitHub. Wait a minute and retry."})
-                    return
-
-                if "access_token" in token_resp:
-                    gh_token.set(token_resp["access_token"])
-                    device_prompt.set(None)
-                    ui.notification_show("GitHub account connected.", type="message")
-                    return
-
-                err = token_resp.get("error")
-                if err == "authorization_pending":
-                    continue
-                if err == "slow_down":
-                    interval = min(interval + 10, 30)
-                    continue
-
-                device_prompt.set({
-                    "error": token_resp.get("error_description") or f"Auth failed: {err or poll_status}",
-                })
-                return
-
-            if gen == peek(auth_gen):
-                device_prompt.set({"error": "Device code expired. Click Connect GitHub Account to try again."})
-        finally:
-            if gen == peek(auth_gen):
-                gh_polling.set(False)
 
     @render.ui
     def gh_auth_banner():
-        prompt = device_prompt.get()
-        if prompt:
-            if "error" in prompt:
-                return ui.div(prompt["error"], class_="alert alert-danger py-2 small")
-            if "info" in prompt:
-                return ui.div(prompt["info"], class_="text-muted small mb-2")
+        s = gh_state()
+        status = s.get("status")
+        if status == "requesting":
+            return ui.div("Requesting a GitHub login code...", class_="text-muted small mb-2")
+        if status == "waiting":
+            code, uri = s["user_code"], s["verification_uri"]
             return ui.div(
                 ui.div("Authorize GitHub in the new tab using this code:", class_="fw-semibold"),
                 ui.div(
-                    ui.tags.code(prompt["user_code"], class_="fs-5 px-2 py-1 bg-white border rounded"),
-                    ui.input_action_button(
-                        "btn_copy_code",
-                        "Copied!" if prompt.get("copied") else "Copy Code",
-                        class_="btn-sm btn-outline-primary",
+                    ui.tags.code(code, class_="fs-5 px-2 py-1 bg-white border rounded"),
+                    ui.tags.button(
+                        "Copy Code",
+                        type="button",
+                        class_="btn btn-sm btn-outline-primary",
+                        **{"data-gh-copy": code},
                     ),
                     class_="d-flex align-items-center gap-2 my-2",
                 ),
                 ui.div(
-                    ui.tags.a(
-                        f"Open {prompt['verification_uri']}",
-                        href=prompt["verification_uri"],
-                        target="_blank",
-                        rel="noopener noreferrer",
-                    ),
+                    "No tab opened? ",
+                    ui.tags.a(f"Open {uri}", href=uri, target="_blank", rel="noopener noreferrer"),
                     class_="mb-1",
                 ),
-                ui.div(
-                    "Polling GitHub until approved—click Cancel Login above to abort.",
-                    class_="text-muted",
-                ),
+                ui.div("Waiting for approval. Click Cancel Login to stop.", class_="text-muted"),
                 class_="alert alert-info py-2 small",
             )
-        if gh_token.get():
+        if status == "connected":
             return ui.div("GitHub connected for this session.", class_="text-success small mb-2")
-        return ui.div("Not connected. Connect GitHub to open a PR from your account.", class_="text-muted small mb-2")
+        if status == "error":
+            return ui.div(s.get("message", "GitHub login failed."), class_="alert alert-danger py-2 small")
+        return ui.div(
+            "Not connected. Connect GitHub to open a PR from your account.",
+            class_="text-muted small mb-2",
+        )
 
     @reactive.effect
     @reactive.event(input.btn_open_pr)
     async def _open_pr():
+        if peek(pr_busy):
+            return
         raw_doc = doc_bytes.get()
-        token = gh_token.get()
+        token = gh_token()
         if raw_doc is None or not token:
             ui.notification_show("Build a .docx and connect GitHub first.", type="error")
             return
@@ -407,6 +291,8 @@ def app_server(input, output, session):
                     "pr_url": res["pr_url"],
                     "path": res.get("path", f"recipes/docx/{slug}.docx"),
                 })
+            elif status == 401:
+                pr_result.set({"error": "GitHub rejected the login. Click Disconnect, then connect again."})
             elif status == 429:
                 retry = res.get("retry_after_seconds", "some")
                 pr_result.set({
