@@ -9,6 +9,7 @@ from src.github_pr import (
     request_device_code,
     slugify_recipe,
     submit_recipe_pr,
+    copy_to_clipboard,
 )
 from src.helpers import (
     hm_from_minutes,
@@ -204,13 +205,23 @@ def app_server(input, output, session):
     # Enable PR button only when both a docx and a GitHub session exist
     @reactive.effect
     def _sync_pr_button():
+        polling = gh_polling.get()
         can_submit = (
                 (doc_bytes.get() is not None)
                 and (gh_token.get() is not None)
                 and (not pr_busy.get())
         )
         ui.update_action_button("btn_open_pr", disabled=not can_submit)
-        ui.update_action_button("btn_gh_connect", disabled=gh_polling.get())
+        ui.update_action_button("btn_gh_connect", disabled=polling)
+        ui.update_action_button("btn_gh_cancel", disabled=not polling)
+
+    @reactive.effect
+    @reactive.event(input.btn_gh_cancel)
+    def _cancel_gh_login():
+        auth_gen.set(peek(auth_gen) + 1)
+        gh_polling.set(False)
+        device_prompt.set(None)
+        ui.notification_show("Cancelled GitHub login.", type="message")
 
     @reactive.effect
     @reactive.event(input.btn_gh_disconnect)
@@ -219,7 +230,19 @@ def app_server(input, output, session):
         gh_polling.set(False)
         gh_token.set(None)
         device_prompt.set(None)
+        pr_result.set(None)
         ui.notification_show("Disconnected GitHub session.", type="message")
+
+    @reactive.effect
+    @reactive.event(input.btn_copy_code)
+    def _copy_device_code():
+        prompt = peek(device_prompt) or {}
+        code = prompt.get("user_code")
+        if not code:
+            return
+        copy_to_clipboard(code)
+        device_prompt.set({**prompt, "copied": True})
+        ui.notification_show("Copied code to clipboard.", type="message")
 
     @reactive.effect
     @reactive.event(input.btn_gh_connect)
@@ -257,9 +280,17 @@ def app_server(input, output, session):
             device_prompt.set({
                 "verification_uri": verification_uri,
                 "user_code": user_code,
+                "copied": False,
             })
+            copy_to_clipboard(user_code)
+            try:
+                import js
+
+                js.window.open(verification_uri, "_blank", "noopener,noreferrer")
+            except Exception:
+                pass
             ui.notification_show(
-                f"GitHub code: {user_code} — open {verification_uri}",
+                f"Code {user_code} copied — authorize in the new tab.",
                 type="message",
                 duration=15,
             )
@@ -318,13 +349,28 @@ def app_server(input, output, session):
             if "info" in prompt:
                 return ui.div(prompt["info"], class_="text-muted small mb-2")
             return ui.div(
-                ui.div("Authorize in GitHub using this one-time code:", class_="fw-semibold"),
-                ui.div(ui.tags.code(prompt["user_code"], class_="fs-5"), class_="my-1"),
-                ui.tags.a(
-                    prompt["verification_uri"],
-                    href=prompt["verification_uri"],
-                    target="_blank",
-                    rel="noopener noreferrer",
+                ui.div("Authorize GitHub in the new tab using this code:", class_="fw-semibold"),
+                ui.div(
+                    ui.tags.code(prompt["user_code"], class_="fs-5 px-2 py-1 bg-white border rounded"),
+                    ui.input_action_button(
+                        "btn_copy_code",
+                        "Copied!" if prompt.get("copied") else "Copy Code",
+                        class_="btn-sm btn-outline-primary",
+                    ),
+                    class_="d-flex align-items-center gap-2 my-2",
+                ),
+                ui.div(
+                    ui.tags.a(
+                        f"Open {prompt['verification_uri']}",
+                        href=prompt["verification_uri"],
+                        target="_blank",
+                        rel="noopener noreferrer",
+                    ),
+                    class_="mb-1",
+                ),
+                ui.div(
+                    "Polling GitHub until approved—click Cancel Login above to abort.",
+                    class_="text-muted",
                 ),
                 class_="alert alert-info py-2 small",
             )

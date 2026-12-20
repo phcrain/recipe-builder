@@ -14,8 +14,18 @@ def pr_panel_ui():
         ui.input_text_area("pr_notes", "PR notes (optional)", rows=2, width="100%"),
         ui.div(
             ui.input_action_button("btn_gh_connect", "Connect GitHub Account"),
-            ui.input_action_button("btn_gh_disconnect", "Disconnect", class_="btn-outline-secondary"),
-            class_="d-flex gap-2 mb-2",
+            ui.input_action_button(
+                "btn_gh_cancel",
+                "Cancel Login",
+                class_="btn-outline-warning",
+                disabled=True,
+            ),
+            ui.input_action_button(
+                "btn_gh_disconnect",
+                "Disconnect",
+                class_="btn-outline-secondary",
+            ),
+            class_="d-flex flex-wrap gap-2 mb-2",
         ),
         ui.output_ui("gh_auth_banner"),
         ui.input_action_button("btn_open_pr", "Create Pull Request", class_="btn-outline-primary"),
