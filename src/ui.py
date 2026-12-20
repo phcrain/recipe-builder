@@ -7,8 +7,8 @@ def pr_panel_ui():
         ui.card_header("Publish to phcrain/recipe-library"),
         ui.input_text(
             "pr_slug",
-            "File slug (saved to recipes/docx/<slug>.docx)",
-            placeholder="auto-generated from title if blank",
+            "File name (<file-name>.docx)",
+            placeholder="generated from title if blank",
             width="100%",
         ),
         ui.input_text_area("pr_notes", "PR notes (optional)", rows=2, width="100%"),

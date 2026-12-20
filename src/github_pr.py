@@ -2,7 +2,7 @@ import base64
 import json
 from pyodide.http import pyfetch
 
-RELAY_BASE_URL = "https://recipe-pr-relay.<your-subdomain>.workers.dev"
+RELAY_BASE_URL = "https://recipe-pr-relay.p-crain.workers.dev"
 
 def slugify_recipe(title: str) -> str:
     chars = [c.lower() if c.isalnum() else "-" for c in title]
