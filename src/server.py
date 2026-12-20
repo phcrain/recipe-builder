@@ -1,8 +1,15 @@
+import asyncio
 import re
 from pathlib import Path
 from shiny import reactive, render, ui
 from src.builder import build_recipe
 from src.config import DOCX_MIME
+from src.github_pr import (
+    poll_device_token,
+    request_device_code,
+    slugify_recipe,
+    submit_recipe_pr,
+)
 from src.helpers import (
     hm_from_minutes,
     minutes_from_hm,
@@ -16,7 +23,6 @@ async def fetch_bytes(url):
     try:
         from pyodide.http import pyfetch  # only exists inside the browser
     except ImportError:
-        import asyncio
         import urllib.request
 
         def get():
@@ -35,6 +41,12 @@ async def fetch_bytes(url):
 def app_server(input, output, session):
     doc_bytes = reactive.Value(None)
     doc_name = reactive.Value("Recipe.docx")
+    doc_title = reactive.Value("")
+
+    gh_token = reactive.Value(None)
+    device_prompt = reactive.Value(None)  # {"verification_uri": ..., "user_code": ...}
+    pr_result = reactive.Value(None)
+    pr_busy = reactive.Value(False)
 
     custom_total = reactive.Value(False)  # True once the user edits Total by hand
 
@@ -75,8 +87,6 @@ def app_server(input, output, session):
     # Total follows prep + cook until the user changes it themselves
     @reactive.effect
     def _detect_custom_total():
-        # Runs only when Total's own inputs change (prep/cook are read isolated),
-        # so our own programmatic updates to Total never look like a user edit
         total = minutes("total")
         with reactive.isolate():
             auto = auto_total()
@@ -84,11 +94,9 @@ def app_server(input, output, session):
 
     @reactive.effect
     def _follow_prep_and_cook():
-        auto = auto_total()  # re-runs whenever prep or cook change
+        auto = auto_total()
         with reactive.isolate():
             if custom_total.get():
-                # If prep + cook now happens to match the user's own total, go
-                # back to following
                 if minutes("total") == auto:
                     custom_total.set(False)
                 return
@@ -124,6 +132,7 @@ def app_server(input, output, session):
     @reactive.event(input.build)
     async def _build():
         doc_bytes.set(None)
+        pr_result.set(None)
 
         title = input.title().strip()
         if not title:
@@ -135,7 +144,6 @@ def app_server(input, output, session):
             ui.notification_show("The top of the yield range must be at least the bottom.", type="error")
             return
 
-        # Get the photo: an upload wins over a url
         photo = None
         try:
             upload, url = input.photo(), input.photo_url().strip()
@@ -153,28 +161,33 @@ def app_server(input, output, session):
             return
 
         try:
-            doc_bytes.set(
-                build_recipe(
-                    title=title,
-                    prep=minutes("prep"),
-                    cook=minutes("cook"),
-                    total=minutes("total"),
-                    yield_low=low,
-                    yield_high=high,
-                    yield_unit=input.yield_unit(),
-                    description=input.description(),
-                    ingredients=input.ingredients(),
-                    directions=input.directions(),
-                    photo=photo,
-                )
+            built = build_recipe(
+                title=title,
+                prep=minutes("prep"),
+                cook=minutes("cook"),
+                total=minutes("total"),
+                yield_low=low,
+                yield_high=high,
+                yield_unit=input.yield_unit(),
+                description=input.description(),
+                ingredients=input.ingredients(),
+                directions=input.directions(),
+                photo=photo,
             )
-        except Exception as e:  # e.g. a file that isn't actually an image
+        except Exception as e:
             ui.notification_show(f"Couldn't build the document: {e}", type="error", duration=12)
             return
 
-        # File name: the title with anything that isn't a letter/number/dash made into _
+        doc_bytes.set(built)
+        doc_title.set(title)
         doc_name.set(re.sub(r"[^\w-]+", "_", title).strip("_") + ".docx")
-        ui.notification_show("Document ready - use the Download button.", type="message")
+
+        with reactive.isolate():
+            current_slug = (input.pr_slug() or "").strip()
+        if not current_slug:
+            ui.update_text("pr_slug", value=slugify_recipe(title))
+
+        ui.notification_show("Document ready - download it or open a PR.", type="message")
 
     @render.ui
     def download_area():
@@ -185,3 +198,147 @@ def app_server(input, output, session):
     @render.download_button(filename=lambda: peek(doc_name), media_type=DOCX_MIME)
     def download_doc():
         yield peek(doc_bytes)
+
+    # Enable PR button only when both a docx and a GitHub session exist
+    @reactive.effect
+    def _sync_pr_button():
+        can_submit = (doc_bytes.get() is not None) and (gh_token.get() is not None) and (not pr_busy.get())
+        ui.update_action_button("btn_open_pr", disabled=not can_submit)
+
+    @reactive.effect
+    @reactive.event(input.btn_gh_disconnect)
+    def _disconnect_gh():
+        gh_token.set(None)
+        device_prompt.set(None)
+        ui.notification_show("Disconnected GitHub session.", type="message")
+
+    @reactive.effect
+    @reactive.event(input.btn_gh_connect)
+    async def _connect_gh():
+        device_prompt.set(None)
+        try:
+            flow = await request_device_code()
+        except Exception as e:
+            device_prompt.set({"error": f"Failed to start GitHub login: {e}"})
+            return
+
+        device_code = flow.get("device_code")
+        user_code = flow.get("user_code")
+        verification_uri = flow.get("verification_uri")
+        interval = int(flow.get("interval", 5))
+        expires_in = int(flow.get("expires_in", 600))
+
+        if not device_code or not user_code or not verification_uri:
+            device_prompt.set({"error": flow.get("error_description") or "Unexpected Device Flow response."})
+            return
+
+        device_prompt.set({
+            "verification_uri": verification_uri,
+            "user_code": user_code,
+        })
+
+        elapsed = 0
+        while elapsed < expires_in:
+            await asyncio.sleep(interval)
+            elapsed += interval
+            try:
+                token_resp = await poll_device_token(device_code)
+            except Exception as e:
+                device_prompt.set({"error": f"Polling error: {e}"})
+                return
+
+            if "access_token" in token_resp:
+                gh_token.set(token_resp["access_token"])
+                device_prompt.set(None)
+                ui.notification_show("GitHub account connected.", type="message")
+                return
+
+            err = token_resp.get("error")
+            if err == "authorization_pending":
+                continue
+            if err == "slow_down":
+                interval += 5
+                continue
+            device_prompt.set({"error": token_resp.get("error_description") or f"Auth failed: {err}"})
+            return
+
+        device_prompt.set({"error": "Device code expired. Click Connect GitHub Account to try again."})
+
+    @render.ui
+    def gh_auth_banner():
+        prompt = device_prompt.get()
+        if prompt:
+            if "error" in prompt:
+                return ui.div(prompt["error"], class_="alert alert-danger py-2 small")
+            return ui.div(
+                ui.div("Authorize in GitHub using this one-time code:", class_="fw-semibold"),
+                ui.div(ui.tags.code(prompt["user_code"], class_="fs-5"), class_="my-1"),
+                ui.tags.a(
+                    prompt["verification_uri"],
+                    href=prompt["verification_uri"],
+                    target="_blank",
+                    rel="noopener noreferrer",
+                ),
+                class_="alert alert-info py-2 small",
+            )
+        if gh_token.get():
+            return ui.div("GitHub connected for this session.", class_="text-success small mb-2")
+        return ui.div("Not connected. Connect GitHub to open a PR from your account.", class_="text-muted small mb-2")
+
+    @reactive.effect
+    @reactive.event(input.btn_open_pr)
+    async def _open_pr():
+        raw_doc = doc_bytes.get()
+        token = gh_token.get()
+        if raw_doc is None or not token:
+            ui.notification_show("Build a .docx and connect GitHub first.", type="error")
+            return
+
+        pr_busy.set(True)
+        pr_result.set({"info": "Forking (if needed), committing .docx, and opening pull request..."})
+        try:
+            title = peek(doc_title) or (input.title() or "").strip() or "Recipe"
+            slug = (input.pr_slug() or "").strip() or slugify_recipe(title)
+            notes = (input.pr_notes() or "").strip()
+            res = await submit_recipe_pr(
+                token=token,
+                title=title,
+                docx_bytes=raw_doc,
+                slug=slug,
+                notes=notes,
+            )
+            status = res.get("_status", 500)
+            if status == 201 and res.get("pr_url"):
+                pr_result.set({
+                    "ok": True,
+                    "pr_url": res["pr_url"],
+                    "path": res.get("path", f"recipes/docx/{slug}.docx"),
+                })
+            elif status == 429:
+                retry = res.get("retry_after_seconds", "some")
+                pr_result.set({
+                    "error": f"{res.get('error', 'Rate limit exceeded')} (retry in ~{retry}s).",
+                })
+            else:
+                pr_result.set({"error": res.get("error") or f"PR failed (HTTP {status})."})
+        except Exception as e:
+            pr_result.set({"error": f"Request failed: {e}"})
+        finally:
+            pr_busy.set(False)
+
+    @render.ui
+    def pr_status():
+        info = pr_result.get()
+        if not info:
+            return None
+        if info.get("info"):
+            return ui.div(info["info"], class_="text-muted small mt-2")
+        if info.get("ok"):
+            return ui.div(
+                "Pull request opened (",
+                ui.tags.code(info["path"]),
+                "): ",
+                ui.tags.a(info["pr_url"], href=info["pr_url"], target="_blank", rel="noopener noreferrer"),
+                class_="alert alert-success py-2 small mt-2",
+            )
+        return ui.div(info.get("error", "Unknown error"), class_="alert alert-danger py-2 small mt-2")

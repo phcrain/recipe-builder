@@ -2,6 +2,28 @@ from shiny import ui
 from src.helpers import MAX_HOURS, MAX_YIELD
 
 
+def pr_panel_ui():
+    return ui.card(
+        ui.card_header("Publish to phcrain/recipe-library"),
+        ui.input_text(
+            "pr_slug",
+            "File slug (saved to recipes/docx/<slug>.docx)",
+            placeholder="auto-generated from title if blank",
+            width="100%",
+        ),
+        ui.input_text_area("pr_notes", "PR notes (optional)", rows=2, width="100%"),
+        ui.div(
+            ui.input_action_button("btn_gh_connect", "Connect GitHub Account"),
+            ui.input_action_button("btn_gh_disconnect", "Disconnect", class_="btn-outline-secondary"),
+            class_="d-flex gap-2 mb-2",
+        ),
+        ui.output_ui("gh_auth_banner"),
+        ui.input_action_button("btn_open_pr", "Create Pull Request", class_="btn-outline-primary"),
+        ui.output_ui("pr_status"),
+        class_="mb-4",
+    )
+
+
 def time_inputs(prefix, label):
     """A labelled pair of whole-number inputs: hours (0-99) and minutes (0-59)."""
     return ui.div(
@@ -121,10 +143,11 @@ app_ui = ui.page_fluid(
         ui.output_ui("download_area"),
         class_="d-flex align-items-center gap-3 my-3",
     ),
+    pr_panel_ui(),
     ui.div(
         "SHINYLIVE_APP_READY",
         id="app-ready",
-        style="display: none;"
+        style="display: none;",
     ),
     title="Recipe Doc Builder",
 )

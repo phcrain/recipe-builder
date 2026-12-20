@@ -224,3 +224,8 @@ __marimo__/
 
 # Shinylive Docs
 docs/
+
+# Wrangler files
+worker/.wrangler/
+worker/node_modules/
+worker/.dev.vars
