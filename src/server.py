@@ -6,6 +6,7 @@ from shiny.types import SilentException
 from src.builder import build_recipe
 from src.config import DOCX_MIME
 from src.github_pr import slugify_recipe, submit_recipe_pr
+from src.ui import pr_panel_ui
 from src.helpers import (
     hm_from_minutes,
     minutes_from_hm,
@@ -41,6 +42,7 @@ def app_server(input, output, session):
 
     pr_result = reactive.Value(None)
     pr_busy = reactive.Value(False)
+    show_pr = reactive.Value(False)  # the publish panel appears with the first document
 
     # GitHub login runs in the browser (src/gh_auth_js.py) and reports its state
     # as input.gh_auth(): {"status": "idle" | "requesting" | "waiting" |
@@ -191,10 +193,13 @@ def app_server(input, output, session):
         doc_title.set(title)
         doc_name.set(re.sub(r"[^\w-]+", "_", title).strip("_") + ".docx")
 
-        with reactive.isolate():
-            current_slug = (input.pr_slug() or "").strip()
-        if not current_slug:
-            ui.update_text("pr_slug", value=slugify_recipe(title))
+        if not peek(show_pr):
+            show_pr.set(True)  # the panel renders with the slug already filled in
+        else:
+            with reactive.isolate():
+                current_slug = (input.pr_slug() or "").strip()
+            if not current_slug:
+                ui.update_text("pr_slug", value=slugify_recipe(title))
 
         ui.notification_show("Document ready - download it or open a PR.", type="message")
 
@@ -208,19 +213,31 @@ def app_server(input, output, session):
     def download_doc():
         yield peek(doc_bytes)
 
-    # Button states follow the login state reported by the browser
-    @reactive.effect
-    def _sync_buttons():
+    @render.ui
+    def pr_panel():
+        if not show_pr.get():
+            return None
+        return pr_panel_ui(slug=slugify_recipe(peek(doc_title)))
+
+    # Only the button that can be used right now is shown
+    @render.ui
+    def gh_controls():
         status = gh_state().get("status")
-        busy = status in ("requesting", "waiting")
+        if status in ("requesting", "waiting"):
+            button = ui.input_action_button("btn_gh_cancel", "Cancel Login", class_="btn-outline-warning")
+        elif status == "connected":
+            button = ui.input_action_button("btn_gh_disconnect", "Disconnect", class_="btn-outline-secondary")
+        else:
+            button = ui.input_action_button("btn_gh_connect", "Connect GitHub Account")
+        return ui.div(button, class_="mb-2")
+
+    @reactive.effect
+    def _sync_pr_button():
         can_submit = (
             doc_bytes.get() is not None
             and gh_token() is not None
             and not pr_busy.get()
         )
-        ui.update_action_button("btn_gh_connect", disabled=busy or status == "connected")
-        ui.update_action_button("btn_gh_cancel", disabled=not busy)
-        ui.update_action_button("btn_gh_disconnect", disabled=status != "connected")
         ui.update_action_button("btn_open_pr", disabled=not can_submit)
 
     @render.ui

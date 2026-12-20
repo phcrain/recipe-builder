@@ -9,17 +9,41 @@ export interface Env {
 }
 
 const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_BODY_BYTES = MAX_BYTES * 2; // base64 is ~4/3 larger than the file; headroom for JSON
 const HOURLY_LIMIT = 5;
 const DAILY_LIMIT = 15;
+const MAX_TITLE = 120;
+const MAX_NOTES = 2000;
 
-function corsHeaders(origin: string, allowed: string): HeadersInit {
-  const allowOrigin = origin === allowed ? origin : allowed;
+/** An error that should reach the browser as a JSON body with a real status. */
+class HttpError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+    public extra: Record<string, unknown> = {},
+    public ghStatus?: number
+  ) {
+    super(message);
+  }
+}
+
+function corsHeaders(allowed: string): HeadersInit {
   return {
-    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Origin": allowed,
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    "Vary": "Origin",
+    Vary: "Origin",
   };
+}
+
+async function readJson<T>(request: Request): Promise<T> {
+  const len = Number(request.headers.get("Content-Length") ?? "0");
+  if (len > MAX_BODY_BYTES) throw new HttpError(413, "Request too large");
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new HttpError(400, "Request body must be valid JSON");
+  }
 }
 
 function decodeDocx(b64: string): Uint8Array | null {
@@ -47,18 +71,29 @@ async function consumeQuota(kv: KVNamespace, userId: number) {
   const hCount = Number((await kv.get(hKey)) ?? "0");
   const dCount = Number((await kv.get(dKey)) ?? "0");
 
+  // Hands back the slot when the PR doesn't get created, so a failed attempt
+  // doesn't eat the user's hourly allowance. KV isn't atomic, so these limits
+  // are best-effort; use a Durable Object if they ever need to be exact.
+  const release = async () => {
+    const [h, d] = await Promise.all([kv.get(hKey), kv.get(dKey)]);
+    await Promise.all([
+      kv.put(hKey, String(Math.max(0, Number(h ?? "0") - 1)), { expirationTtl: 3700 }),
+      kv.put(dKey, String(Math.max(0, Number(d ?? "0") - 1)), { expirationTtl: 90000 }),
+    ]);
+  };
+
   if (hCount >= HOURLY_LIMIT) {
-    return { allowed: false, retryAfter: (hourBucket + 1) * 3600 - now, reason: "Hourly PR limit reached" };
+    return { allowed: false, retryAfter: (hourBucket + 1) * 3600 - now, reason: "Hourly PR limit reached", release };
   }
   if (dCount >= DAILY_LIMIT) {
-    return { allowed: false, retryAfter: (dayBucket + 1) * 86400 - now, reason: "Daily PR limit reached" };
+    return { allowed: false, retryAfter: (dayBucket + 1) * 86400 - now, reason: "Daily PR limit reached", release };
   }
 
   await Promise.all([
     kv.put(hKey, String(hCount + 1), { expirationTtl: 3700 }),
     kv.put(dKey, String(dCount + 1), { expirationTtl: 90000 }),
   ]);
-  return { allowed: true, retryAfter: 0, reason: "" };
+  return { allowed: true, retryAfter: 0, reason: "", release };
 }
 
 async function gh(token: string, path: string, init: RequestInit = {}) {
@@ -73,72 +108,84 @@ async function gh(token: string, path: string, init: RequestInit = {}) {
     },
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
   if (!res.ok) {
-    throw new Error(`GitHub ${path} (${res.status}): ${data?.message ?? text}`);
+    const msg = data?.message ?? text.slice(0, 200);
+    // A rejected token must reach the client as 401 so it can ask the user to reconnect.
+    const status = res.status === 401 ? 401 : 502;
+    throw new HttpError(status, `GitHub ${path} (${res.status}): ${msg}`, {}, res.status);
   }
   return data;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const origin = request.headers.get("Origin") ?? "";
-    const headers = corsHeaders(origin, env.ALLOWED_ORIGIN);
-    const url = new URL(request.url);
+async function route(request: Request, env: Env, headers: HeadersInit): Promise<Response> {
+  const url = new URL(request.url);
 
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
-    if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
+  if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers });
 
-    // CORS-safe Device Flow proxy (no client_secret used)
-    if (url.pathname === "/device/code") {
-      const res = await fetch("https://github.com/login/device/code", {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID, scope: "public_repo" }),
-      });
-      return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
-    }
+  // Browsers always send Origin on cross-origin POSTs. This stops other websites from
+  // using the relay; it can't stop a script that fakes the header, so rate-limit by IP too.
+  if (request.headers.get("Origin") !== env.ALLOWED_ORIGIN) {
+    throw new HttpError(403, "Origin not allowed");
+  }
 
-    if (url.pathname === "/device/token") {
-      const { device_code } = (await request.json()) as { device_code?: string };
-      if (!device_code) return Response.json({ error: "missing_device_code" }, { status: 400, headers });
-      const res = await fetch("https://github.com/login/oauth/access_token", {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_id: env.GITHUB_CLIENT_ID,
-          device_code,
-          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-        }),
-      });
-      return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
-    }
+  // CORS-safe Device Flow proxy (no client_secret used)
+  if (url.pathname === "/device/code") {
+    const res = await fetch("https://github.com/login/device/code", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID, scope: "public_repo" }),
+    });
+    return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
+  }
 
-    if (url.pathname !== "/pr") return new Response("Not Found", { status: 404, headers });
+  if (url.pathname === "/device/token") {
+    const { device_code } = await readJson<{ device_code?: string }>(request);
+    if (!device_code) throw new HttpError(400, "Missing device code", { error_code: "missing_device_code" });
+    const res = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: env.GITHUB_CLIENT_ID,
+        device_code,
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      }),
+    });
+    return new Response(await res.text(), { status: res.status, headers: { ...headers, "Content-Type": "application/json" } });
+  }
 
-    const auth = request.headers.get("Authorization") ?? "";
-    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (!token) return Response.json({ error: "Missing user token" }, { status: 401, headers });
+  if (url.pathname !== "/pr") return new Response("Not Found", { status: 404, headers });
 
-    // Validate account via immutable numeric ID
-    const user = await gh(token, "/user");
-    const userId: number = user.id;
-    const userLogin: string = user.login;
+  const auth = request.headers.get("Authorization") ?? "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!token) throw new HttpError(401, "Missing user token");
 
-    const body = (await request.json()) as { slug?: string; title?: string; notes?: string; docx_base64?: string };
-    const slug = (body.slug ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
-    if (!slug || slug.length > 80 || !body.docx_base64 || !decodeDocx(body.docx_base64)) {
-      return Response.json({ error: "Invalid slug or .docx payload" }, { status: 400, headers });
-    }
+  // Validate account via immutable numeric ID
+  const user = await gh(token, "/user");
+  const userId: number = user.id;
+  const userLogin: string = user.login;
 
-    const quota = await consumeQuota(env.PR_LIMITS, userId);
-    if (!quota.allowed) {
-      return Response.json(
-        { error: quota.reason, retry_after_seconds: quota.retryAfter },
-        { status: 429, headers: { ...headers, "Retry-After": String(quota.retryAfter) } }
-      );
-    }
+  const body = await readJson<{ slug?: string; title?: string; notes?: string; docx_base64?: string }>(request);
+  const slug = (body.slug ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
+  if (!slug || slug.length > 80 || !body.docx_base64 || !decodeDocx(body.docx_base64)) {
+    throw new HttpError(400, "Invalid slug or .docx payload");
+  }
+  const title = (body.title ?? slug).slice(0, MAX_TITLE);
+  const notes = body.notes?.slice(0, MAX_NOTES);
 
+  const quota = await consumeQuota(env.PR_LIMITS, userId);
+  if (!quota.allowed) {
+    throw new HttpError(429, quota.reason, { retry_after_seconds: quota.retryAfter });
+  }
+
+  let created = false;
+  try {
     // Fork phcrain/recipe-library into the user's account & wait for default branch
     await gh(token, `/repos/${env.TARGET_OWNER}/${env.TARGET_REPO}/forks`, { method: "POST" });
 
@@ -148,11 +195,12 @@ export default {
         const ref = await gh(token, `/repos/${userLogin}/${env.TARGET_REPO}/git/ref/heads/${env.TARGET_BRANCH}`);
         baseSha = ref.object.sha;
         break;
-      } catch {
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 401) throw e;
         await new Promise((r) => setTimeout(r, 1500));
       }
     }
-    if (!baseSha) return Response.json({ error: "Fork still initializing; try again" }, { status: 503, headers });
+    if (!baseSha) throw new HttpError(503, "Fork still initializing; try again");
 
     const branch = `recipe/${slug}-${crypto.randomUUID().slice(0, 8)}`;
     await gh(token, `/repos/${userLogin}/${env.TARGET_REPO}/git/refs`, {
@@ -162,25 +210,57 @@ export default {
 
     const cleanDir = env.TARGET_DIR.replace(/^\/+|\/+$/g, "");
     const filePath = `${cleanDir}/${slug}.docx`;
-    await gh(token, `/repos/${userLogin}/${env.TARGET_REPO}/contents/${filePath}`, {
-      method: "PUT",
-      body: JSON.stringify({
-        message: `Add recipe: ${body.title ?? slug}`,
-        content: body.docx_base64,
-        branch,
-      }),
-    });
+    try {
+      await gh(token, `/repos/${userLogin}/${env.TARGET_REPO}/contents/${filePath}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          message: `Add recipe: ${title}`,
+          content: body.docx_base64,
+          branch,
+        }),
+      });
+    } catch (e) {
+      // PUT without a sha fails with 422 when the file already exists
+      if (e instanceof HttpError && e.ghStatus === 422) {
+        throw new HttpError(409, "A recipe with that file name already exists. Change the file name and try again.");
+      }
+      throw e;
+    }
 
     const pr = await gh(token, `/repos/${env.TARGET_OWNER}/${env.TARGET_REPO}/pulls`, {
       method: "POST",
       body: JSON.stringify({
-        title: `Recipe: ${body.title ?? slug}`,
-        body: body.notes ?? `Submitted via recipe-builder by @${userLogin}.`,
+        title: `Recipe: ${title}`,
+        body: notes || `Submitted via recipe-builder by @${userLogin}.`,
         head: `${userLogin}:${branch}`,
         base: env.TARGET_BRANCH,
       }),
     });
 
+    created = true;
     return Response.json({ pr_url: pr.html_url, number: pr.number, path: filePath }, { status: 201, headers });
+  } finally {
+    if (!created) await quota.release().catch(() => {});
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const headers = corsHeaders(env.ALLOWED_ORIGIN);
+    try {
+      return await route(request, env, headers);
+    } catch (e) {
+      // Always answer with JSON + CORS headers, otherwise the browser only sees an opaque network error.
+      if (e instanceof HttpError) {
+        const extra: Record<string, unknown> = { ...e.extra };
+        const out: HeadersInit =
+          e.status === 429 && typeof extra.retry_after_seconds === "number"
+            ? { ...headers, "Retry-After": String(extra.retry_after_seconds) }
+            : headers;
+        return Response.json({ error: e.message, ...extra }, { status: e.status, headers: out });
+      }
+      console.error(e);
+      return Response.json({ error: "Unexpected relay error" }, { status: 500, headers });
+    }
   },
 };

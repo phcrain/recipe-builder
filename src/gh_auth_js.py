@@ -7,6 +7,9 @@ instead, and reports its state to Python as input.gh_auth().
 
 GH_AUTH_JS = r"""
 (() => {
+  if (window.__recipeGhAuth) return; // never install twice: two copies would each start a login
+  window.__recipeGhAuth = true;
+
   const RELAY = "https://recipe-pr-relay.p-crain.workers.dev";
   const MAX_ERRORS = 3;
 
@@ -29,6 +32,7 @@ GH_AUTH_JS = r"""
     try { data = await resp.json(); } catch (_) {}
     if (!data || typeof data !== "object") data = {};
     data._status = resp.status;
+    console.debug("[gh-auth]", new Date().toISOString().slice(11, 19), path, "->", resp.status, data.error || "");
     return data;
   }
 
@@ -66,15 +70,17 @@ GH_AUTH_JS = r"""
       try {
         const r = await postJson("/device/token", { device_code: flow.device_code }, mine.ctl.signal);
         if (run !== mine) return;
-        errors = 0;
 
         if (r.access_token) {
           stop();
           return set({ status: "connected", token: r.access_token });
         }
         if (r._status === 429) {
-          return fail("Rate limited while waiting for GitHub. Wait a minute, then try again.");
+          return fail("Rate limited (HTTP 429) while waiting for approval: " + (r.error_description || r.error || "no detail given") + ". Wait a minute, then try again.");
         }
+        // An error status with no GitHub error code (e.g. the relay is down) counts as a failed attempt.
+        if (r._status >= 400 && !r.error) throw new Error("HTTP " + r._status);
+        errors = 0;
         if (r.error === "slow_down") {
           interval += 5000; // GitHub's spec: add 5 seconds
         } else if (r.error && r.error !== "authorization_pending") {

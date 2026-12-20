@@ -3,32 +3,19 @@ from src.gh_auth_js import GH_AUTH_JS
 from src.helpers import MAX_HOURS, MAX_YIELD
 
 
-def pr_panel_ui():
+def pr_panel_ui(slug=""):
+    """Shown once a document exists. Controls and status are filled in by the server."""
     return ui.card(
         ui.card_header("Publish to phcrain/recipe-library"),
         ui.input_text(
             "pr_slug",
             "File name (<file-name>.docx)",
+            value=slug,
             placeholder="generated from title if blank",
             width="100%",
         ),
         ui.input_text_area("pr_notes", "PR notes (optional)", rows=2, width="100%"),
-        ui.div(
-            ui.input_action_button("btn_gh_connect", "Connect GitHub Account"),
-            ui.input_action_button(
-                "btn_gh_cancel",
-                "Cancel Login",
-                class_="btn-outline-warning",
-                disabled=True,
-            ),
-            ui.input_action_button(
-                "btn_gh_disconnect",
-                "Disconnect",
-                class_="btn-outline-secondary",
-                disabled=True,
-            ),
-            class_="d-flex flex-wrap gap-2 mb-2",
-        ),
+        ui.output_ui("gh_controls"),
         ui.output_ui("gh_auth_banner"),
         ui.input_action_button(
             "btn_open_pr",
@@ -161,7 +148,7 @@ app_ui = ui.page_fluid(
         ui.output_ui("download_area"),
         class_="d-flex align-items-center gap-3 my-3",
     ),
-    pr_panel_ui(),
+    ui.output_ui("pr_panel"),
     ui.div(
         "SHINYLIVE_APP_READY",
         id="app-ready",
