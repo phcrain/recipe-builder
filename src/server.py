@@ -249,21 +249,16 @@ def app_server(input, output, session):
         if status == "waiting":
             code, uri = s["user_code"], s["verification_uri"]
             return ui.div(
-                ui.div("Authorize GitHub in the new tab using this code:", class_="fw-semibold"),
+                ui.div("Your GitHub login code:", class_="fw-semibold"),
                 ui.div(
                     ui.tags.code(code, class_="fs-5 px-2 py-1 bg-white border rounded"),
                     ui.tags.button(
-                        "Copy Code",
+                        "Copy code & open GitHub",
                         type="button",
-                        class_="btn btn-sm btn-outline-primary",
-                        **{"data-gh-copy": code},
+                        class_="btn btn-sm btn-primary",
+                        **{"data-gh-copy": code, "data-gh-open": uri},
                     ),
                     class_="d-flex align-items-center gap-2 my-2",
-                ),
-                ui.div(
-                    "No tab opened? ",
-                    ui.tags.a(f"Open {uri}", href=uri, target="_blank", rel="noopener noreferrer"),
-                    class_="mb-1",
                 ),
                 ui.div("Waiting for approval. Click Cancel Login to stop.", class_="text-muted"),
                 class_="alert alert-info py-2 small",

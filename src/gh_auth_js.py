@@ -13,7 +13,7 @@ GH_AUTH_JS = r"""
   const RELAY = "https://recipe-pr-relay.p-crain.workers.dev";
   const MAX_ERRORS = 3;
 
-  let run = null; // { ctl, tab, navigated, timer } while a login is in progress
+  let run = null; // { ctl, timer } while a login is in progress
   let state = { status: "idle" };
 
   const set = (next) => {
@@ -47,16 +47,8 @@ GH_AUTH_JS = r"""
     run = null;
   }
 
-  function closeUnusedTab(r) {
-    if (r && r.tab && !r.navigated) {
-      try { r.tab.close(); } catch (_) {}
-    }
-  }
-
   function fail(message) {
-    const r = run;
     stop();
-    closeUnusedTab(r);
     set({ status: "error", message });
   }
 
@@ -84,6 +76,7 @@ GH_AUTH_JS = r"""
         // An error status with no GitHub error code (e.g. the relay is down) counts as a failed attempt.
         if (r._status >= 400 && !r.error) throw new Error("HTTP " + r._status);
         errors = 0;
+
         if (r.error === "slow_down") {
           interval += 5000; // GitHub's spec: add 5 seconds
         } else if (r.error && r.error !== "authorization_pending") {
@@ -99,12 +92,12 @@ GH_AUTH_JS = r"""
     mine.timer = setTimeout(tick, interval);
   }
 
+  // Connect only fetches the code. Nothing is opened or copied here: that
+  // happens when the user clicks "Copy code & open GitHub" (copyAndOpen).
   async function connect() {
     if (run) return; // already in progress: ignore repeat clicks
 
-    // Has to happen synchronously inside the click, or popup blockers refuse it.
-    const tab = window.open("", "_blank");
-    const mine = (run = { ctl: new AbortController(), tab, navigated: false, timer: null });
+    const mine = (run = { ctl: new AbortController(), timer: null });
     set({ status: "requesting" });
 
     try {
@@ -115,14 +108,6 @@ GH_AUTH_JS = r"""
         return fail("Could not start GitHub login (HTTP " + flow._status + "): " + (flow.error_description || flow.error || flow._text || "no detail given"));
       }
 
-      if (tab && !tab.closed) {
-        try { tab.opener = null; } catch (_) {}
-        tab.location.href = flow.verification_uri;
-        mine.navigated = true;
-      }
-      // Best effort; the Copy Code button is the reliable path.
-      if (navigator.clipboard) navigator.clipboard.writeText(flow.user_code).catch(() => {});
-
       set({ status: "waiting", user_code: flow.user_code, verification_uri: flow.verification_uri });
       poll(mine, flow);
     } catch (e) {
@@ -132,9 +117,7 @@ GH_AUTH_JS = r"""
   }
 
   function cancel() {
-    const r = run;
     stop();
-    closeUnusedTab(r);
     set({ status: "idle" });
   }
 
@@ -143,13 +126,40 @@ GH_AUTH_JS = r"""
     set({ status: "idle" });
   }
 
-  function copyCode(btn) {
+  function legacyCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) {}
+    ta.remove();
+    return ok;
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(() => true, () => legacyCopy(text));
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+
+  // One click does both, so the browser allows the clipboard write and the new tab.
+  function copyAndOpen(btn) {
     const code = btn.dataset.ghCopy;
-    if (!navigator.clipboard) { btn.textContent = "Select and copy the code"; return; }
-    navigator.clipboard.writeText(code).then(
-      () => { btn.textContent = "Copied!"; },
-      () => { btn.textContent = "Copy failed - select the code"; }
-    );
+    const uri = btn.dataset.ghOpen;
+    const copied = copyText(code);
+    const tab = uri ? window.open(uri, "_blank") : null;
+    if (tab) { try { tab.opener = null; } catch (_) {} }
+    copied.then((ok) => {
+      btn.textContent = !ok
+        ? "Couldn't copy - select the code above"
+        : tab
+          ? "Copied! Paste it in the GitHub tab"
+          : "Copied! Now open github.com/login/device";
+    });
   }
 
   document.addEventListener("click", (e) => {
@@ -158,7 +168,7 @@ GH_AUTH_JS = r"""
     if (t.id === "btn_gh_connect") connect();
     else if (t.id === "btn_gh_cancel") cancel();
     else if (t.id === "btn_gh_disconnect") disconnect();
-    else copyCode(t);
+    else copyAndOpen(t);
   });
 
   window.addEventListener("pagehide", stop);
