@@ -1,0 +1,15 @@
+name = "recipe-pr-relay"
+main = "src/index.ts"
+compatibility_date = "2026-06-01"
+
+[vars]
+ALLOWED_ORIGIN = "https://phcrain.github.io"
+TARGET_OWNER = "phcrain"
+TARGET_REPO = "recipe-library"
+TARGET_BRANCH = "main"
+TARGET_DIR = "recipes/docx"
+GITHUB_CLIENT_ID = "Ov23liJn8QMrMZrnbdOH"
+
+[[kv_namespaces]]
+binding = "PR_LIMITS"
+id = "af330f51e1bd417f97e6f3d8f2770560"
